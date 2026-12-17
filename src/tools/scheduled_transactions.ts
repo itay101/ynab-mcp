@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getClient } from "../client.js";
 import { budgetIdSchema, lastKnowledgeSchema } from "../schemas.js";
 import { wrapHandler } from "../utils.js";
+import type { Capabilities } from "../backend.js";
 
 const frequencyEnum = z
   .enum([
@@ -156,7 +157,7 @@ const scheduledTransactionBaseSchema = {
     .describe("Flag color."),
 };
 
-export function register(server: McpServer, token: string): void {
+export function register(server: McpServer, token: string, capabilities: Capabilities): void {
   server.tool(
     "list_scheduled_transactions",
     "List all scheduled transactions in a budget.",
@@ -174,30 +175,36 @@ export function register(server: McpServer, token: string): void {
     (args) => wrapHandler(() => getScheduledTransaction(args, token))
   );
 
-  server.tool(
-    "create_scheduled_transaction",
-    "Create a new scheduled (recurring) transaction. Amounts are in milliunits (1000 = $1.00).",
-    scheduledTransactionBaseSchema,
-    (args) => wrapHandler(() => createScheduledTransaction(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "create_scheduled_transaction",
+      "Create a new scheduled (recurring) transaction. Amounts are in milliunits (1000 = $1.00).",
+      scheduledTransactionBaseSchema,
+      (args) => wrapHandler(() => createScheduledTransaction(args, token))
+    );
+  }
 
-  server.tool(
-    "update_scheduled_transaction",
-    "Update an existing scheduled transaction. Amounts are in milliunits (1000 = $1.00).",
-    {
-      ...scheduledTransactionBaseSchema,
-      scheduled_transaction_id: z.string().describe("The scheduled transaction ID to update."),
-    },
-    (args) => wrapHandler(() => updateScheduledTransaction(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "update_scheduled_transaction",
+      "Update an existing scheduled transaction. Amounts are in milliunits (1000 = $1.00).",
+      {
+        ...scheduledTransactionBaseSchema,
+        scheduled_transaction_id: z.string().describe("The scheduled transaction ID to update."),
+      },
+      (args) => wrapHandler(() => updateScheduledTransaction(args, token))
+    );
+  }
 
-  server.tool(
-    "delete_scheduled_transaction",
-    "Delete a scheduled transaction by ID.",
-    {
-      budget_id: budgetIdSchema,
-      scheduled_transaction_id: z.string().describe("The scheduled transaction ID to delete."),
-    },
-    (args) => wrapHandler(() => deleteScheduledTransaction(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "delete_scheduled_transaction",
+      "Delete a scheduled transaction by ID.",
+      {
+        budget_id: budgetIdSchema,
+        scheduled_transaction_id: z.string().describe("The scheduled transaction ID to delete."),
+      },
+      (args) => wrapHandler(() => deleteScheduledTransaction(args, token))
+    );
+  }
 }

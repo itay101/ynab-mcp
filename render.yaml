@@ -16,3 +16,15 @@ services:
         sync: false
       - key: SERVER_URL
         sync: false
+      # BACKEND=budget-app talks to the budget app's read-only API instead of
+      # YNAB (see docs/budget-app-backend.md). Unset or "ynab" keeps YNAB.
+      - key: BACKEND
+        sync: false
+      - key: BUDGET_APP_API_URL
+        sync: false
+      - key: BUDGET_APP_SUPABASE_URL
+        sync: false
+      - key: BUDGET_APP_CLIENT_ID
+        sync: false
+      - key: BUDGET_APP_CLIENT_SECRET
+        sync: false

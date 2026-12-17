@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getClient } from "../client.js";
 import { budgetIdSchema, lastKnowledgeSchema } from "../schemas.js";
 import { wrapHandler } from "../utils.js";
+import type { Capabilities } from "../backend.js";
 
 export async function listBudgets(args: { include_accounts?: boolean }, token: string) {
   const client = getClient(token);
@@ -20,7 +21,7 @@ export async function getBudget(
   return response.data;
 }
 
-export function register(server: McpServer, token: string): void {
+export function register(server: McpServer, token: string, capabilities: Capabilities): void {
   server.tool(
     "list_budgets",
     "List all budgets accessible to the authenticated user.",

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getClient } from "../client.js";
 import { budgetIdSchema, lastKnowledgeSchema } from "../schemas.js";
 import { wrapHandler } from "../utils.js";
+import type { Capabilities } from "../backend.js";
 
 export async function listCategories(
   args: { budget_id?: string; last_knowledge_of_server?: number },
@@ -44,7 +45,7 @@ export async function updateCategoryBudget(
   return response.data;
 }
 
-export function register(server: McpServer, token: string): void {
+export function register(server: McpServer, token: string, capabilities: Capabilities): void {
   server.tool(
     "list_categories",
     "List all category groups and their categories for a budget.",
@@ -62,17 +63,19 @@ export function register(server: McpServer, token: string): void {
     (args) => wrapHandler(() => getCategory(args, token))
   );
 
-  server.tool(
-    "update_category_budget",
-    "Set the budgeted amount for a category in a specific month. Amounts are in milliunits (1000 = $1.00).",
-    {
-      budget_id: budgetIdSchema,
-      month: z
-        .string()
-        .describe("The month in YYYY-MM-DD format, or 'current' for the current month."),
-      category_id: z.string().describe("The category ID."),
-      budgeted: z.number().int().describe("Budgeted amount in milliunits (1000 = $1.00)."),
-    },
-    (args) => wrapHandler(() => updateCategoryBudget(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "update_category_budget",
+      "Set the budgeted amount for a category in a specific month. Amounts are in milliunits (1000 = $1.00).",
+      {
+        budget_id: budgetIdSchema,
+        month: z
+          .string()
+          .describe("The month in YYYY-MM-DD format, or 'current' for the current month."),
+        category_id: z.string().describe("The category ID."),
+        budgeted: z.number().int().describe("Budgeted amount in milliunits (1000 = $1.00)."),
+      },
+      (args) => wrapHandler(() => updateCategoryBudget(args, token))
+    );
+  }
 }

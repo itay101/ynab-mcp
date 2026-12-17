@@ -4,7 +4,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import { YNABOAuthProvider } from "./auth.js";
+import { UpstreamOAuthProvider } from "./auth.js";
+import { loadBackend, type Capabilities } from "./backend.js";
+import { setApiBaseUrl } from "./client.js";
 import { register as registerBudgets } from "./tools/budgets.js";
 import { register as registerAccounts } from "./tools/accounts.js";
 import { register as registerCategories } from "./tools/categories.js";
@@ -13,42 +15,48 @@ import { register as registerTransactions } from "./tools/transactions.js";
 import { register as registerScheduledTransactions } from "./tools/scheduled_transactions.js";
 import { register as registerMonths } from "./tools/months.js";
 
-function createMcpServer(token: string): McpServer {
+function createMcpServer(token: string, capabilities: Capabilities): McpServer {
   const server = new McpServer({ name: "ynab-mcp", version: "1.0.0" });
-  registerBudgets(server, token);
-  registerAccounts(server, token);
-  registerCategories(server, token);
-  registerPayees(server, token);
-  registerTransactions(server, token);
-  registerScheduledTransactions(server, token);
-  registerMonths(server, token);
+  registerBudgets(server, token, capabilities);
+  registerAccounts(server, token, capabilities);
+  registerCategories(server, token, capabilities);
+  registerPayees(server, token, capabilities);
+  registerTransactions(server, token, capabilities);
+  registerScheduledTransactions(server, token, capabilities);
+  registerMonths(server, token, capabilities);
   return server;
 }
 
-if (process.env.PORT) {
-  // ── HTTP mode (Railway) ──────────────────────────────────────────────────
-  const ynabClientId = process.env.YNAB_CLIENT_ID;
-  const ynabClientSecret = process.env.YNAB_CLIENT_SECRET;
-  const serverUrl = process.env.SERVER_URL;
+const httpMode = Boolean(process.env.PORT);
+let backend: ReturnType<typeof loadBackend>;
+try {
+  backend = loadBackend(process.env, httpMode);
+} catch (err) {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+setApiBaseUrl(backend.apiBaseUrl);
+console.error(`[startup] backend=${backend.id} writes=${backend.capabilities.writes}`);
 
-  if (!ynabClientId || !ynabClientSecret || !serverUrl) {
-    console.error(
-      "Error: YNAB_CLIENT_ID, YNAB_CLIENT_SECRET, and SERVER_URL must be set in HTTP mode."
-    );
+if (process.env.PORT) {
+  // ── HTTP mode (Render) ───────────────────────────────────────────────────
+  const serverUrl = process.env.SERVER_URL;
+  if (!serverUrl || !backend.oauth) {
+    console.error("Error: SERVER_URL must be set in HTTP mode.");
     process.exit(1);
   }
 
   const port = parseInt(process.env.PORT, 10);
-  const provider = new YNABOAuthProvider(ynabClientId, ynabClientSecret, serverUrl);
+  const provider = new UpstreamOAuthProvider(backend.oauth, serverUrl);
   const issuerUrl = new URL(serverUrl);
   const resourceMetadataUrl = `${serverUrl}/.well-known/oauth-protected-resource`;
 
   const app = express();
   app.set("trust proxy", 1);
   app.use(express.json());
-  app.use(mcpAuthRouter({ provider, issuerUrl, resourceName: "YNAB MCP Server" }));
+  app.use(mcpAuthRouter({ provider, issuerUrl, resourceName: backend.resourceName }));
 
-  // YNAB OAuth callback — YNAB redirects here after user approves
+  // Upstream OAuth callback — YNAB or the budget app redirects here after the user approves
   app.get("/oauth/callback", async (req, res) => {
     const { code, state, error } = req.query as Record<string, string>;
     if (error) {
@@ -74,7 +82,7 @@ if (process.env.PORT) {
     try {
       const token = req.auth!.token;
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      const server = createMcpServer(token);
+      const server = createMcpServer(token, backend.capabilities);
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
       res.on("finish", () => server.close());
@@ -99,7 +107,7 @@ if (process.env.PORT) {
     console.error("Error: YNAB_API_TOKEN must be set in stdio mode.");
     process.exit(1);
   }
-  const server = createMcpServer(token);
+  const server = createMcpServer(token, backend.capabilities);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

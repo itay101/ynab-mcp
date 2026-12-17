@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getClient } from "../client.js";
 import { budgetIdSchema, lastKnowledgeSchema } from "../schemas.js";
 import { wrapHandler } from "../utils.js";
+import type { Capabilities } from "../backend.js";
 
 export async function listPayees(
   args: { budget_id?: string; last_knowledge_of_server?: number },
@@ -44,7 +45,7 @@ export async function getPayeeLocation(
   return response.data;
 }
 
-export function register(server: McpServer, token: string): void {
+export function register(server: McpServer, token: string, capabilities: Capabilities): void {
   server.tool(
     "list_payees",
     "List all payees in a budget.",
@@ -62,20 +63,24 @@ export function register(server: McpServer, token: string): void {
     (args) => wrapHandler(() => getPayee(args, token))
   );
 
-  server.tool(
-    "list_payee_locations",
-    "List all payee locations in a budget (geographic coordinates for payees).",
-    { budget_id: budgetIdSchema },
-    (args) => wrapHandler(() => listPayeeLocations(args, token))
-  );
+  if (capabilities.payeeLocations) {
+    server.tool(
+      "list_payee_locations",
+      "List all payee locations in a budget (geographic coordinates for payees).",
+      { budget_id: budgetIdSchema },
+      (args) => wrapHandler(() => listPayeeLocations(args, token))
+    );
+  }
 
-  server.tool(
-    "get_payee_location",
-    "Get all geographic locations associated with a specific payee.",
-    {
-      budget_id: budgetIdSchema,
-      payee_id: z.string().describe("The payee ID."),
-    },
-    (args) => wrapHandler(() => getPayeeLocation(args, token))
-  );
+  if (capabilities.payeeLocations) {
+    server.tool(
+      "get_payee_location",
+      "Get all geographic locations associated with a specific payee.",
+      {
+        budget_id: budgetIdSchema,
+        payee_id: z.string().describe("The payee ID."),
+      },
+      (args) => wrapHandler(() => getPayeeLocation(args, token))
+    );
+  }
 }
