@@ -19,3 +19,18 @@ describe("getClient", () => {
     expect(a).not.toBe(b);
   });
 });
+
+describe("setApiBaseUrl", () => {
+  it("sends requests to another YNAB-shaped API when set, and back to YNAB when cleared", async () => {
+    const ynab = await import("ynab");
+    const { getClient, setApiBaseUrl } = await import("../src/client.js");
+
+    setApiBaseUrl("https://budget.example.com/api/v1");
+    getClient("tok");
+    expect(vi.mocked(ynab.API)).toHaveBeenLastCalledWith("tok", "https://budget.example.com/api/v1");
+
+    setApiBaseUrl(undefined);
+    getClient("tok");
+    expect(vi.mocked(ynab.API)).toHaveBeenLastCalledWith("tok");
+  });
+});
