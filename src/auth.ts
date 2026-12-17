@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Response } from "express";
 import type {
   OAuthServerProvider,
@@ -11,37 +11,50 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
-
-const YNAB_AUTHORIZE_URL = "https://app.ynab.com/oauth/authorize";
-const YNAB_TOKEN_URL = "https://api.youneedabudget.com/oauth/token";
-const YNAB_USER_URL = "https://api.youneedabudget.com/v1/user";
+import type { UpstreamOAuthConfig } from "./backend.js";
 
 interface PendingAuth {
   clientRedirectUri: string;
   clientState?: string;
   codeChallenge: string;
+  /** Our own PKCE verifier for the upstream, when it takes PKCE. */
+  upstreamCodeVerifier?: string;
   expiresAt: number;
 }
 
 interface PendingCode {
-  ynabAccessToken: string;
-  ynabRefreshToken: string;
+  upstreamAccessToken: string;
+  upstreamRefreshToken: string;
+  upstreamExpiresIn: number;
   codeChallenge: string;
   expiresAt: number;
 }
 
-export class YNABOAuthProvider implements OAuthServerProvider {
-  private readonly ynabClientId: string;
-  private readonly ynabClientSecret: string;
+interface UpstreamTokenResponse {
+  access_token: string;
+  refresh_token: string;
+  expires_in?: number;
+}
+
+function pkceChallenge(verifier: string): string {
+  return createHash("sha256").update(verifier).digest("base64url");
+}
+
+/**
+ * The OAuth server MCP clients sign in to. It forwards each sign-in to the
+ * upstream service (YNAB or the budget app's Supabase OAuth server) and hands
+ * the upstream's tokens back to the MCP client.
+ */
+export class UpstreamOAuthProvider implements OAuthServerProvider {
+  private readonly upstream: UpstreamOAuthConfig;
   private readonly callbackUrl: string;
 
   private readonly _clients = new Map<string, OAuthClientInformationFull>();
   private readonly _pendingAuths = new Map<string, PendingAuth>();
   private readonly _pendingCodes = new Map<string, PendingCode>();
 
-  constructor(ynabClientId: string, ynabClientSecret: string, serverUrl: string) {
-    this.ynabClientId = ynabClientId;
-    this.ynabClientSecret = ynabClientSecret;
+  constructor(upstream: UpstreamOAuthConfig, serverUrl: string) {
+    this.upstream = upstream;
     this.callbackUrl = `${serverUrl}/oauth/callback`;
   }
 
@@ -68,17 +81,26 @@ export class YNABOAuthProvider implements OAuthServerProvider {
   ): Promise<void> {
     this._cleanupExpired();
     const serverState = randomUUID();
+    const upstreamCodeVerifier = this.upstream.usePkce
+      ? randomBytes(32).toString("base64url")
+      : undefined;
     this._pendingAuths.set(serverState, {
       clientRedirectUri: params.redirectUri,
       clientState: params.state,
       codeChallenge: params.codeChallenge,
+      upstreamCodeVerifier,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
-    const url = new URL(YNAB_AUTHORIZE_URL);
-    url.searchParams.set("client_id", this.ynabClientId);
+    const url = new URL(this.upstream.authorizeUrl);
+    url.searchParams.set("client_id", this.upstream.clientId);
     url.searchParams.set("response_type", "code");
     url.searchParams.set("redirect_uri", this.callbackUrl);
     url.searchParams.set("state", serverState);
+    if (this.upstream.scope) url.searchParams.set("scope", this.upstream.scope);
+    if (upstreamCodeVerifier) {
+      url.searchParams.set("code_challenge", pkceChallenge(upstreamCodeVerifier));
+      url.searchParams.set("code_challenge_method", "S256");
+    }
     res.redirect(url.toString());
   }
 
@@ -91,27 +113,18 @@ export class YNABOAuthProvider implements OAuthServerProvider {
     const params = new URLSearchParams({
       grant_type: "authorization_code",
       code,
-      client_id: this.ynabClientId,
-      client_secret: this.ynabClientSecret,
+      client_id: this.upstream.clientId,
+      client_secret: this.upstream.clientSecret,
       redirect_uri: this.callbackUrl,
     });
-    const response = await fetch(YNAB_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: params.toString(),
-    });
-    if (!response.ok) {
-      throw new Error(`YNAB token exchange failed: ${response.status}`);
-    }
-    const tokens = (await response.json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
+    if (pending.upstreamCodeVerifier) params.set("code_verifier", pending.upstreamCodeVerifier);
+    const tokens = await this._postToken(params, "token exchange");
 
     const ourCode = randomUUID();
     this._pendingCodes.set(ourCode, {
-      ynabAccessToken: tokens.access_token,
-      ynabRefreshToken: tokens.refresh_token,
+      upstreamAccessToken: tokens.access_token,
+      upstreamRefreshToken: tokens.refresh_token,
+      upstreamExpiresIn: tokens.expires_in ?? this.upstream.defaultExpiresIn,
       codeChallenge: pending.codeChallenge,
       expiresAt: Date.now() + 5 * 60 * 1000,
     });
@@ -141,10 +154,10 @@ export class YNABOAuthProvider implements OAuthServerProvider {
     if (!pending) throw new Error("Authorization code not found or expired");
     this._pendingCodes.delete(code);
     return {
-      access_token: pending.ynabAccessToken,
-      refresh_token: pending.ynabRefreshToken,
+      access_token: pending.upstreamAccessToken,
+      refresh_token: pending.upstreamRefreshToken,
       token_type: "bearer",
-      expires_in: 7200,
+      expires_in: pending.upstreamExpiresIn,
     };
   }
 
@@ -152,47 +165,50 @@ export class YNABOAuthProvider implements OAuthServerProvider {
     _client: OAuthClientInformationFull,
     refreshToken: string
   ): Promise<OAuthTokens> {
-    console.log("[auth] exchangeRefreshToken called — attempting YNAB token refresh");
+    console.log(`[auth] exchangeRefreshToken called — attempting ${this.upstream.name} token refresh`);
     const params = new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
-      client_id: this.ynabClientId,
-      client_secret: this.ynabClientSecret,
+      client_id: this.upstream.clientId,
+      client_secret: this.upstream.clientSecret,
     });
-    const response = await fetch(YNAB_TOKEN_URL, {
+    const tokens = await this._postToken(params, "token refresh");
+    console.log("[auth] exchangeRefreshToken succeeded — new tokens issued");
+    return {
+      access_token: tokens.access_token,
+      refresh_token: tokens.refresh_token,
+      token_type: "bearer",
+      expires_in: tokens.expires_in ?? this.upstream.defaultExpiresIn,
+    };
+  }
+
+  async verifyAccessToken(token: string): Promise<AuthInfo> {
+    const response = await fetch(this.upstream.userUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    console.log(`[auth] verifyAccessToken status=${response.status}`);
+    if (!response.ok) {
+      throw new InvalidTokenError(`Invalid or expired ${this.upstream.name} token`);
+    }
+    return {
+      token,
+      clientId: this.upstream.clientId,
+      scopes: [],
+      expiresAt: Math.floor(Date.now() / 1000) + this.upstream.defaultExpiresIn,
+    };
+  }
+
+  private async _postToken(params: URLSearchParams, what: string): Promise<UpstreamTokenResponse> {
+    const response = await fetch(this.upstream.tokenUrl, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: params.toString(),
     });
     if (!response.ok) {
-      console.log(`[auth] exchangeRefreshToken failed: ${response.status}`);
-      throw new Error(`YNAB token refresh failed: ${response.status}`);
+      console.log(`[auth] ${what} failed: ${response.status}`);
+      throw new Error(`${this.upstream.name} ${what} failed: ${response.status}`);
     }
-    console.log("[auth] exchangeRefreshToken succeeded — new tokens issued");
-    const tokens = (await response.json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    return {
-      access_token: tokens.access_token,
-      refresh_token: tokens.refresh_token,
-      token_type: "bearer",
-      expires_in: 7200,
-    };
-  }
-
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const response = await fetch(YNAB_USER_URL, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    console.log(`[auth] verifyAccessToken status=${response.status}`);
-    if (!response.ok) throw new InvalidTokenError("Invalid or expired YNAB token");
-    return {
-      token,
-      clientId: this.ynabClientId,
-      scopes: [],
-      expiresAt: Math.floor(Date.now() / 1000) + 7200,
-    };
+    return (await response.json()) as UpstreamTokenResponse;
   }
 
   private _cleanupExpired(): void {

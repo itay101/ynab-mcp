@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getClient } from "../client.js";
 import { budgetIdSchema, lastKnowledgeSchema } from "../schemas.js";
 import { wrapHandler } from "../utils.js";
+import type { Capabilities } from "../backend.js";
 
 export async function listBudgetMonths(
   args: { budget_id?: string; last_knowledge_of_server?: number },
@@ -24,7 +25,7 @@ export async function getBudgetMonth(
   return response.data;
 }
 
-export function register(server: McpServer, token: string): void {
+export function register(server: McpServer, token: string, capabilities: Capabilities): void {
   server.tool(
     "list_budget_months",
     "List all budget months for a budget, showing monthly income, budgeted, and spending totals.",

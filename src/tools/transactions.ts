@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getClient } from "../client.js";
 import { budgetIdSchema, lastKnowledgeSchema } from "../schemas.js";
 import { wrapHandler } from "../utils.js";
+import type { Capabilities } from "../backend.js";
 
 const clearedEnum = z
   .enum(["cleared", "uncleared", "reconciled"])
@@ -245,7 +246,7 @@ const transactionCreateSchema = {
   import_id: z.string().optional().describe("Import ID for idempotent imports."),
 };
 
-export function register(server: McpServer, token: string): void {
+export function register(server: McpServer, token: string, capabilities: Capabilities): void {
   server.tool(
     "list_transactions",
     "List transactions for a budget. Optionally filter by date or type.",
@@ -268,58 +269,66 @@ export function register(server: McpServer, token: string): void {
     (args) => wrapHandler(() => getTransaction(args, token))
   );
 
-  server.tool(
-    "create_transaction",
-    "Create a new transaction. Amounts are in milliunits (1000 = $1.00; use negative for outflows).",
-    transactionCreateSchema,
-    (args) => wrapHandler(() => createTransaction(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "create_transaction",
+      "Create a new transaction. Amounts are in milliunits (1000 = $1.00; use negative for outflows).",
+      transactionCreateSchema,
+      (args) => wrapHandler(() => createTransaction(args, token))
+    );
+  }
 
-  server.tool(
-    "update_transaction",
-    "Update an existing transaction. Amounts are in milliunits (1000 = $1.00). Note: account_id, date, and amount are required even for partial updates — the YNAB API replaces the full transaction.",
-    {
-      ...transactionCreateSchema,
-      transaction_id: z.string().describe("The transaction ID to update."),
-    },
-    (args) => wrapHandler(() => updateTransaction(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "update_transaction",
+      "Update an existing transaction. Amounts are in milliunits (1000 = $1.00). Note: account_id, date, and amount are required even for partial updates — the YNAB API replaces the full transaction.",
+      {
+        ...transactionCreateSchema,
+        transaction_id: z.string().describe("The transaction ID to update."),
+      },
+      (args) => wrapHandler(() => updateTransaction(args, token))
+    );
+  }
 
-  server.tool(
-    "delete_transaction",
-    "Delete a transaction by ID.",
-    {
-      budget_id: budgetIdSchema,
-      transaction_id: z.string().describe("The transaction ID to delete."),
-    },
-    (args) => wrapHandler(() => deleteTransaction(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "delete_transaction",
+      "Delete a transaction by ID.",
+      {
+        budget_id: budgetIdSchema,
+        transaction_id: z.string().describe("The transaction ID to delete."),
+      },
+      (args) => wrapHandler(() => deleteTransaction(args, token))
+    );
+  }
 
-  server.tool(
-    "bulk_create_transactions",
-    "Create multiple transactions at once. Amounts are in milliunits (1000 = $1.00).",
-    {
-      budget_id: budgetIdSchema,
-      transactions: z
-        .array(
-          z.object({
-            account_id: z.string(),
-            date: z.string().describe("YYYY-MM-DD"),
-            amount: z.number().int().describe("Milliunits"),
-            payee_id: z.string().optional(),
-            payee_name: z.string().optional(),
-            category_id: z.string().optional(),
-            memo: z.string().optional(),
-            cleared: z.enum(["cleared", "uncleared", "reconciled"]).optional(),
-            approved: z.boolean().optional(),
-            flag_color: z.enum(["red", "orange", "yellow", "green", "blue", "purple"]).optional(),
-            import_id: z.string().optional(),
-          })
-        )
-        .describe("Array of transactions to create."),
-    },
-    (args) => wrapHandler(() => bulkCreateTransactions(args, token))
-  );
+  if (capabilities.writes) {
+    server.tool(
+      "bulk_create_transactions",
+      "Create multiple transactions at once. Amounts are in milliunits (1000 = $1.00).",
+      {
+        budget_id: budgetIdSchema,
+        transactions: z
+          .array(
+            z.object({
+              account_id: z.string(),
+              date: z.string().describe("YYYY-MM-DD"),
+              amount: z.number().int().describe("Milliunits"),
+              payee_id: z.string().optional(),
+              payee_name: z.string().optional(),
+              category_id: z.string().optional(),
+              memo: z.string().optional(),
+              cleared: z.enum(["cleared", "uncleared", "reconciled"]).optional(),
+              approved: z.boolean().optional(),
+              flag_color: z.enum(["red", "orange", "yellow", "green", "blue", "purple"]).optional(),
+              import_id: z.string().optional(),
+            })
+          )
+          .describe("Array of transactions to create."),
+      },
+      (args) => wrapHandler(() => bulkCreateTransactions(args, token))
+    );
+  }
 
   server.tool(
     "list_transactions_by_account",
