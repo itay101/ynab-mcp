@@ -5,6 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { UpstreamOAuthProvider } from "./auth.js";
+import { loadRedirectPolicy } from "./consent.js";
 import { loadBackend, type Capabilities } from "./backend.js";
 import { setApiBaseUrl } from "./client.js";
 import { register as registerBudgets } from "./tools/budgets.js";
@@ -47,7 +48,12 @@ if (process.env.PORT) {
   }
 
   const port = parseInt(process.env.PORT, 10);
-  const provider = new UpstreamOAuthProvider(backend.oauth, serverUrl);
+  const redirectPolicy = loadRedirectPolicy(process.env);
+  console.error(
+    `[startup] allowed redirects: ${redirectPolicy.allowed.length} exact` +
+      (redirectPolicy.allowLoopback ? " + loopback" : "")
+  );
+  const provider = new UpstreamOAuthProvider(backend.oauth, serverUrl, redirectPolicy);
   const issuerUrl = new URL(serverUrl);
   const resourceMetadataUrl = `${serverUrl}/.well-known/oauth-protected-resource`;
 
@@ -55,6 +61,20 @@ if (process.env.PORT) {
   app.set("trust proxy", 1);
   app.use(express.json());
   app.use(mcpAuthRouter({ provider, issuerUrl, resourceName: backend.resourceName }));
+
+  // The consent page's Allow / Deny form posts here
+  app.post("/oauth/consent", express.urlencoded({ extended: false }), (req, res) => {
+    const { consent_id, decision } = (req.body ?? {}) as Record<string, string>;
+    if (!consent_id || !decision) {
+      res.status(400).send("Missing consent_id or decision");
+      return;
+    }
+    try {
+      res.redirect(303, provider.handleConsent(consent_id, decision));
+    } catch (err) {
+      res.status(400).send(err instanceof Error ? err.message : "Consent failed");
+    }
+  });
 
   // Upstream OAuth callback — YNAB or the budget app redirects here after the user approves
   app.get("/oauth/callback", async (req, res) => {

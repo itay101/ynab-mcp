@@ -10,8 +10,18 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import {
+  InvalidClientMetadataError,
+  InvalidTokenError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { UpstreamOAuthConfig } from "./backend.js";
+import {
+  CONSENT_PAGE_HEADERS,
+  DEFAULT_ALLOWED_REDIRECT_URIS,
+  isRedirectAllowed,
+  renderConsentPage,
+  type RedirectPolicy,
+} from "./consent.js";
 
 interface PendingAuth {
   clientRedirectUri: string;
@@ -19,6 +29,14 @@ interface PendingAuth {
   codeChallenge: string;
   /** Our own PKCE verifier for the upstream, when it takes PKCE. */
   upstreamCodeVerifier?: string;
+  expiresAt: number;
+}
+
+/** A sign-in waiting for the person to press Allow or Deny. */
+interface PendingConsent {
+  clientRedirectUri: string;
+  clientState?: string;
+  codeChallenge: string;
   expiresAt: number;
 }
 
@@ -49,19 +67,41 @@ export class UpstreamOAuthProvider implements OAuthServerProvider {
   private readonly upstream: UpstreamOAuthConfig;
   private readonly callbackUrl: string;
 
+  private readonly redirectPolicy: RedirectPolicy;
+
   private readonly _clients = new Map<string, OAuthClientInformationFull>();
+  private readonly _pendingConsents = new Map<string, PendingConsent>();
   private readonly _pendingAuths = new Map<string, PendingAuth>();
   private readonly _pendingCodes = new Map<string, PendingCode>();
 
-  constructor(upstream: UpstreamOAuthConfig, serverUrl: string) {
+  constructor(
+    upstream: UpstreamOAuthConfig,
+    serverUrl: string,
+    redirectPolicy: RedirectPolicy = { allowed: [...DEFAULT_ALLOWED_REDIRECT_URIS], allowLoopback: false }
+  ) {
     this.upstream = upstream;
     this.callbackUrl = `${serverUrl}/oauth/callback`;
+    this.redirectPolicy = redirectPolicy;
   }
 
   get clientsStore(): OAuthRegisteredClientsStore {
     return {
       getClient: (clientId: string) => this._clients.get(clientId),
       registerClient: (clientData) => {
+        const refused = clientData.redirect_uris.filter(
+          (uri) => !isRedirectAllowed(String(uri), this.redirectPolicy)
+        );
+        if (refused.length > 0) {
+          const hosts = refused.map((uri) => {
+            try {
+              return new URL(String(uri)).host;
+            } catch {
+              return "(invalid)";
+            }
+          });
+          console.log(`[auth] registration refused: redirect host(s) ${hosts.join(", ")} not allowed`);
+          throw new InvalidClientMetadataError("redirect_uri is not allowed on this server");
+        }
         const clientId = randomUUID();
         const client: OAuthClientInformationFull = {
           ...clientData,
@@ -74,19 +114,69 @@ export class UpstreamOAuthProvider implements OAuthServerProvider {
     };
   }
 
+  /**
+   * Shows the consent page. Nothing is sent to the upstream until the person
+   * presses Allow (see handleConsent).
+   */
   async authorize(
-    _client: OAuthClientInformationFull,
+    client: OAuthClientInformationFull,
     params: AuthorizationParams,
     res: Response
   ): Promise<void> {
     this._cleanupExpired();
+    const consentId = randomBytes(32).toString("base64url");
+    this._pendingConsents.set(consentId, {
+      clientRedirectUri: params.redirectUri,
+      clientState: params.state,
+      codeChallenge: params.codeChallenge,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    res
+      .status(200)
+      .set(CONSENT_PAGE_HEADERS)
+      .send(
+        renderConsentPage({
+          consentId,
+          clientName: client.client_name,
+          redirectUri: params.redirectUri,
+          upstreamName: this.upstream.name,
+        })
+      );
+  }
+
+  /**
+   * The person's answer on the consent page. Returns where to send the
+   * browser: the upstream's sign-in on Allow, or the client's redirect URI
+   * with error=access_denied on Deny. Each consent id works once.
+   */
+  handleConsent(consentId: string, decision: string): string {
+    this._cleanupExpired();
+    const pending = this._pendingConsents.get(consentId);
+    if (!pending) throw new Error("This sign-in request has expired. Start connecting again.");
+    this._pendingConsents.delete(consentId);
+
+    if (decision !== "allow") {
+      const denied = new URL(pending.clientRedirectUri);
+      denied.searchParams.set("error", "access_denied");
+      denied.searchParams.set("error_description", "The user denied access");
+      if (pending.clientState) denied.searchParams.set("state", pending.clientState);
+      return denied.toString();
+    }
+    return this._upstreamAuthorizeUrl(pending);
+  }
+
+  private _upstreamAuthorizeUrl(params: {
+    clientRedirectUri: string;
+    clientState?: string;
+    codeChallenge: string;
+  }): string {
     const serverState = randomUUID();
     const upstreamCodeVerifier = this.upstream.usePkce
       ? randomBytes(32).toString("base64url")
       : undefined;
     this._pendingAuths.set(serverState, {
-      clientRedirectUri: params.redirectUri,
-      clientState: params.state,
+      clientRedirectUri: params.clientRedirectUri,
+      clientState: params.clientState,
       codeChallenge: params.codeChallenge,
       upstreamCodeVerifier,
       expiresAt: Date.now() + 10 * 60 * 1000,
@@ -101,7 +191,7 @@ export class UpstreamOAuthProvider implements OAuthServerProvider {
       url.searchParams.set("code_challenge", pkceChallenge(upstreamCodeVerifier));
       url.searchParams.set("code_challenge_method", "S256");
     }
-    res.redirect(url.toString());
+    return url.toString();
   }
 
   async handleCallback(code: string, serverState: string): Promise<string> {
@@ -213,6 +303,7 @@ export class UpstreamOAuthProvider implements OAuthServerProvider {
 
   private _cleanupExpired(): void {
     const now = Date.now();
+    for (const [k, v] of this._pendingConsents) if (now > v.expiresAt) this._pendingConsents.delete(k);
     for (const [k, v] of this._pendingAuths) if (now > v.expiresAt) this._pendingAuths.delete(k);
     for (const [k, v] of this._pendingCodes) if (now > v.expiresAt) this._pendingCodes.delete(k);
   }

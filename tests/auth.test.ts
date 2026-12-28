@@ -6,6 +6,7 @@ import type { UpstreamOAuthConfig } from "../src/backend.js";
 const CLIENT_ID = "test-client-id";
 const CLIENT_SECRET = "test-client-secret";
 const SERVER_URL = "https://example.railway.app";
+const CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
 
 const YNAB_UPSTREAM: UpstreamOAuthConfig = {
   name: "YNAB",
@@ -41,23 +42,61 @@ const fakeClient = {
   redirect_uris: ["http://localhost:3000/callback"],
 };
 
+/** A stand-in for express's Response that keeps the consent page's HTML. */
+function consentRes() {
+  const res = {
+    html: "",
+    headers: {} as Record<string, string>,
+    statusCode: 0,
+    status(code: number) {
+      res.statusCode = code;
+      return res;
+    },
+    set(headers: Record<string, string>) {
+      Object.assign(res.headers, headers);
+      return res;
+    },
+    send(body: string) {
+      res.html = body;
+      return res;
+    },
+  };
+  return res;
+}
+
+function consentIdFrom(html: string): string {
+  const match = html.match(/name="consent_id" value="([^"]+)"/);
+  if (!match) throw new Error("no consent_id on the page");
+  return match[1];
+}
+
+/** Runs authorize, presses Allow, and returns the upstream sign-in URL. */
+async function authorizeAndAllow(
+  provider: UpstreamOAuthProvider,
+  params: { redirectUri: string; state?: string; codeChallenge: string }
+): Promise<URL> {
+  const res = consentRes();
+  await provider.authorize(fakeClient as never, { ...params, scopes: [] }, res as never);
+  return new URL(provider.handleConsent(consentIdFrom(res.html), "allow"));
+}
+
 describe("UpstreamOAuthProvider.clientsStore", () => {
   it("registerClient stores the client under a new client_id", async () => {
     const provider = makeProvider();
     const registered = await provider.clientsStore.registerClient!({
-      redirect_uris: ["http://localhost:4321/cb"],
+      redirect_uris: [CLAUDE_CALLBACK],
     } as Parameters<typeof provider.clientsStore.registerClient>[0]);
 
     expect(registered.client_id).toBeTruthy();
     expect(registered.client_id).not.toBe(CLIENT_ID);
     expect(registered.client_secret).toBeUndefined();
-    expect(registered.redirect_uris).toContain("http://localhost:4321/cb");
+    expect(registered.redirect_uris).toContain(CLAUDE_CALLBACK);
   });
 
   it("getClient returns previously registered client", async () => {
     const provider = makeProvider();
     const registered = await provider.clientsStore.registerClient!({
-      redirect_uris: ["http://localhost:4321/cb"],
+      redirect_uris: [CLAUDE_CALLBACK],
     } as Parameters<typeof provider.clientsStore.registerClient>[0]);
 
     const found = await provider.clientsStore.getClient(registered.client_id);
@@ -106,17 +145,12 @@ describe("UpstreamOAuthProvider.handleCallback", () => {
   it("exchanges code with YNAB and returns redirect URL", async () => {
     const provider = makeProvider();
 
-    // Seed a pending auth by calling authorize
-    const fakeRes = { redirect: vi.fn() } as unknown as import("express").Response;
-    await provider.authorize(fakeClient as never, {
+    // Seed a pending auth: authorize, then Allow on the consent page
+    const redirectedUrl = await authorizeAndAllow(provider, {
       redirectUri: "http://localhost:9999/cb",
       state: "client-state",
       codeChallenge: "abc123",
-      scopes: [],
-    }, fakeRes);
-
-    // Extract server_state from the redirect call
-    const redirectedUrl = new URL((fakeRes.redirect as ReturnType<typeof vi.fn>).mock.calls[0][0] as string);
+    });
     const serverState = redirectedUrl.searchParams.get("state")!;
 
     vi.stubGlobal(
@@ -139,13 +173,10 @@ describe("UpstreamOAuthProvider.handleCallback", () => {
 
 describe("UpstreamOAuthProvider.challengeForAuthorizationCode + exchangeAuthorizationCode", () => {
   async function setupPendingCode(provider: UpstreamOAuthProvider): Promise<string> {
-    const fakeRes = { redirect: vi.fn() } as unknown as import("express").Response;
-    await provider.authorize(fakeClient as never, {
+    const redirectedUrl = await authorizeAndAllow(provider, {
       redirectUri: "http://localhost:9999/cb",
       codeChallenge: "challenge-xyz",
-      scopes: [],
-    }, fakeRes);
-    const redirectedUrl = new URL((fakeRes.redirect as ReturnType<typeof vi.fn>).mock.calls[0][0] as string);
+    });
     const serverState = redirectedUrl.searchParams.get("state")!;
 
     vi.stubGlobal(
@@ -220,14 +251,11 @@ describe("UpstreamOAuthProvider.exchangeRefreshToken", () => {
 
 describe("UpstreamOAuthProvider with a PKCE upstream (budget app)", () => {
   async function startAuthorize(provider: UpstreamOAuthProvider): Promise<URL> {
-    const fakeRes = { redirect: vi.fn() } as unknown as import("express").Response;
-    await provider.authorize(fakeClient as never, {
+    return authorizeAndAllow(provider, {
       redirectUri: "http://localhost:9999/cb",
       state: "client-state",
       codeChallenge: "client-challenge",
-      scopes: [],
-    }, fakeRes);
-    return new URL((fakeRes.redirect as ReturnType<typeof vi.fn>).mock.calls[0][0] as string);
+    });
   }
 
   it("sends the user to the upstream authorize URL with its own S256 challenge and scope", async () => {
@@ -305,5 +333,92 @@ describe("UpstreamOAuthProvider with a PKCE upstream (budget app)", () => {
     const url = await startAuthorize(provider);
     expect(url.searchParams.has("code_challenge")).toBe(false);
     expect(url.searchParams.has("scope")).toBe(false);
+  });
+});
+
+describe("UpstreamOAuthProvider registration allowlist and consent", () => {
+  it("refuses to register a redirect URI that isn't allowed", async () => {
+    const provider = makeProvider();
+    await expect(
+      Promise.resolve().then(() =>
+        provider.clientsStore.registerClient!({
+          redirect_uris: [CLAUDE_CALLBACK, "https://evil.example/cb"],
+        } as Parameters<typeof provider.clientsStore.registerClient>[0])
+      )
+    ).rejects.toThrow("redirect_uri is not allowed on this server");
+  });
+
+  it("registers loopback URIs when the policy allows them", async () => {
+    const provider = new UpstreamOAuthProvider(YNAB_UPSTREAM, SERVER_URL, {
+      allowed: [],
+      allowLoopback: true,
+    });
+    const registered = await provider.clientsStore.registerClient!({
+      redirect_uris: ["http://localhost:4321/cb"],
+    } as Parameters<typeof provider.clientsStore.registerClient>[0]);
+    expect(registered.redirect_uris).toContain("http://localhost:4321/cb");
+  });
+
+  it("shows a consent page that can't be framed and doesn't touch the upstream", async () => {
+    const provider = makeProvider();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const res = consentRes();
+    await provider.authorize(
+      { ...fakeClient, client_name: "Claude" } as never,
+      { redirectUri: CLAUDE_CALLBACK, state: "s", codeChallenge: "c", scopes: [] },
+      res as never
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["X-Frame-Options"]).toBe("DENY");
+    expect(res.headers["Content-Security-Policy"]).toContain("frame-ancestors 'none'");
+    expect(res.headers["Cache-Control"]).toBe("no-store");
+    expect(res.html).toContain("Claude");
+    expect(res.html).toContain("claude.ai");
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends the browser to the upstream on Allow", async () => {
+    const provider = makeProvider();
+    const url = await authorizeAndAllow(provider, {
+      redirectUri: CLAUDE_CALLBACK,
+      codeChallenge: "c",
+    });
+    expect(url.origin + url.pathname).toBe(YNAB_UPSTREAM.authorizeUrl);
+    expect(url.searchParams.get("redirect_uri")).toBe(`${SERVER_URL}/oauth/callback`);
+  });
+
+  it("sends the browser back with access_denied on Deny", async () => {
+    const provider = makeProvider();
+    const res = consentRes();
+    await provider.authorize(
+      fakeClient as never,
+      { redirectUri: CLAUDE_CALLBACK, state: "client-state", codeChallenge: "c", scopes: [] },
+      res as never
+    );
+    const back = new URL(provider.handleConsent(consentIdFrom(res.html), "deny"));
+    expect(back.origin + back.pathname).toBe(CLAUDE_CALLBACK);
+    expect(back.searchParams.get("error")).toBe("access_denied");
+    expect(back.searchParams.get("state")).toBe("client-state");
+    expect(back.searchParams.get("code")).toBeNull();
+  });
+
+  it("accepts each consent id once", async () => {
+    const provider = makeProvider();
+    const res = consentRes();
+    await provider.authorize(
+      fakeClient as never,
+      { redirectUri: CLAUDE_CALLBACK, codeChallenge: "c", scopes: [] },
+      res as never
+    );
+    const id = consentIdFrom(res.html);
+    provider.handleConsent(id, "allow");
+    expect(() => provider.handleConsent(id, "allow")).toThrow("expired");
+  });
+
+  it("refuses an unknown consent id", () => {
+    const provider = makeProvider();
+    expect(() => provider.handleConsent("made-up", "allow")).toThrow("expired");
   });
 });
